@@ -277,14 +277,19 @@ Text-to-speech (OpenAI-compatible JSON subset).
 | `language` | string | model default | language code |
 | `speed` | number | `1.0` | only `1.0` is accepted; other values return 400 |
 | `sample_rate` | int | model default | output sample rate, from 8000 Hz through the model rate (22050 Hz for the supported NanoCodec model) |
-| `response_format` | string | `wav` | `wav` or `pcm` |
+| `response_format` | string | `wav` | `wav`, `pcm`, `json`, `verbose_json`, `srt`, or `vtt` |
+| `audio_format` | string | `wav` | `wav` or `pcm`; container used for the base64 `audio` field when `response_format` is `json` or `verbose_json` |
+| `debug_alignment` | bool | `false` | include per-step cross-attention alignment data (`alignment_steps`, `token_words`, `seconds_per_frame`) in JSON responses |
 
-Response: mono signed PCM16, either in a WAV container or raw little-endian
-bytes with the matching content type. The complete audio is buffered before the
-HTTP response; streaming synthesis is not part of this compatibility subset.
+Response:
+- `wav` / `pcm`: mono signed PCM16, either in a WAV container or raw little-endian bytes with the matching content type.
+- `json` / `verbose_json`: JSON object containing `{text, language, voice, sample_rate, duration, audio_format, audio, words}`, where `audio` is base64-encoded WAV or PCM and `words` is `[{word, start, end}]` in seconds derived from Magpie's decoder cross-attention. Word timestamps are supported for IPA, byte, Hindi, and Arabic tokenizers; Mandarin and Japanese return an empty `words` list.
+- `srt` / `vtt`: subtitle cues built from the word timestamps.
 
-Local voice names are case-insensitive and are listed in the `voices` field of
-the speech entry returned by `GET /v1/models`. `<model-id>.<voice>` is also
+The complete audio is buffered before the HTTP response; streaming synthesis is not part of this compatibility subset.
+
+`GET /v1/audio/voices` returns `{model, voices, languages}` for the loaded TTS model. Local voice names are case-insensitive and are also listed in the `voices` field of
+the speech entry returned by `GET /v1/models` (which reports `word_timestamps: true`). `<model-id>.<voice>` is also
 accepted. `default` and supported OpenAI voice aliases such as `alloy` select
 the server's configured default local speaker; they do not provide the
 corresponding hosted OpenAI voices. An unrecognized local name returns 400.

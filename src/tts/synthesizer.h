@@ -43,10 +43,21 @@ struct SynthesisMetadata {
     size_t chunk_count = 0;
 };
 
+// A spoken word and where it falls in the output audio, in seconds.
+struct WordTiming {
+    std::string word;
+    double start = 0.0;
+    double end = 0.0;
+};
+
 struct PreparedSynthesis {
     SynthesisMetadata metadata;
     std::vector<int32_t> tokens;
     std::vector<std::vector<int32_t>> token_chunks;
+    // Word timestamps: every spoken word in order, and per token of the flattened
+    // token_chunks the index of its word in `words` (-1: not part of a word).
+    std::vector<std::string> words;
+    std::vector<int32_t> token_words;
     MagpieSynthesisOptions options;
     double normalizer_ms = 0.0;
     double tokenizer_ms = 0.0;
@@ -57,7 +68,18 @@ struct SynthesisResult {
     MagpieSynthesisStats stats;
     uint64_t output_samples = 0;
     bool cancelled = false;
+    // Word timestamps from the decoder's text attention; empty when the request carried no
+    // word map (token input, or a tokenizer that does not track words).
+    std::vector<WordTiming> words;
+    std::vector<int32_t> token_words;  // the request's token -> word map (diagnostics)
 };
+
+// Align words to audio from the per-step decoder attention in `stats`; `hop_db` is the output
+// audio's energy in dB per `hop_s` seconds, used to find pauses (empty: skip that refinement).
+std::vector<WordTiming> align_words_from_attention(
+    const MagpieSynthesisStats& stats, const std::vector<std::string>& words,
+    const std::vector<int32_t>& token_words, const std::vector<float>& hop_db = {},
+    double hop_s = 0.0);
 
 class Synthesizer {
    public:

@@ -42,6 +42,11 @@ struct MagpieTokenizerConfig {
 struct MagpieTokenChunk {
     std::string text;
     std::vector<int32_t> tokens;
+    // Word timestamps: the chunk's spoken words, and per token the index of its word in
+    // `words` (-1 for spaces, punctuation, padding and EOS). Both empty when the language's
+    // tokenizer does not track words.
+    std::vector<std::string> words;
+    std::vector<int32_t> word_ids;
 };
 
 struct MagpieTokenizationResult {

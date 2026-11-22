@@ -220,6 +220,18 @@ class MagpieTtsRuntime::Impl {
         }
 
         MagpieSynthesisStats stats;
+        stats.samples_per_frame = metrics.samples_per_frame;
+        stats.codec_sample_rate = metrics.codec_sample_rate;
+        stats.align_frames.reserve(metrics.alignment.size());
+        stats.align_text_offset.reserve(metrics.alignment.size());
+        stats.align_pointer.reserve(metrics.alignment.size());
+        stats.align_scores.reserve(metrics.alignment.size());
+        for (auto& step : metrics.alignment) {
+            stats.align_frames.push_back(step.frames);
+            stats.align_text_offset.push_back(step.text_offset);
+            stats.align_pointer.push_back(step.pointer);
+            stats.align_scores.push_back(std::move(step.scores));
+        }
         stats.sample_rate = stream_->sampleRate();
         stats.generated_frames = metrics.generated_frames;
         stats.chunks = metrics.chunks;

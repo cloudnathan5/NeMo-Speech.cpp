@@ -113,6 +113,16 @@ struct MagpieSynthesisStats {
     double e2e_icl_p95_ms = 0.0;
     double e2e_icl_p99_ms = 0.0;
     double e2e_rtfx = 0.0;
+
+    // Text alignment per decoder step, in output order (see magpie_alignment_step):
+    // align_frames[i] codec frames were emitted for step i; align_scores[i] covers the
+    // flattened text tokens starting at align_text_offset[i] (empty: inserted silence).
+    std::vector<int32_t> align_frames;
+    std::vector<int32_t> align_text_offset;
+    std::vector<int32_t> align_pointer;
+    std::vector<std::vector<float>> align_scores;
+    int samples_per_frame = 0;
+    int codec_sample_rate = 0;
 };
 
 class MagpieTtsRuntime {

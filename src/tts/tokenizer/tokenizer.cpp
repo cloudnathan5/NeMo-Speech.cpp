@@ -693,6 +693,10 @@ class MagpieNativeTokenizer::Impl {
             MagpieTokenChunk out_chunk;
             out_chunk.text = ch.text;
             out_chunk.tokens.assign(ch.tokens.begin(), ch.tokens.end());
+            if (!ch.words.empty() && ch.word_ids.size() == ch.tokens.size()) {
+                out_chunk.words = ch.words;
+                out_chunk.word_ids.assign(ch.word_ids.begin(), ch.word_ids.end());
+            }
             out.tokens.insert(out.tokens.end(), out_chunk.tokens.begin(), out_chunk.tokens.end());
             out.chunks.push_back(std::move(out_chunk));
         }
@@ -813,9 +817,10 @@ class MagpieNativeTokenizer::Impl {
         for (const std::string& sentence : tokenizer_input_units(p, p.text)) {
             chunk ch;
             ch.text = sentence;
-            ch.tokens = tok.encode(sentence);
+            ch.tokens = tok.encode(sentence, &ch.words, &ch.word_ids);
             ch.tokens.push_back(result.eos_id);
             pad_short_text_chunk_before_eos(ch, result.eos_id, pad_id);
+            finish_word_ids(ch);
             result.chunks.push_back(std::move(ch));
         }
         return result;

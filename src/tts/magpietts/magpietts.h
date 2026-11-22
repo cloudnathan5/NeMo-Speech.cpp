@@ -95,7 +95,22 @@ struct stream_latency_metrics {
     double inter_event_p99_ms() const;
 };
 
+// One decoder step's text alignment, recorded for word timestamps. `frames` codec frames were
+// emitted to audio for this step (0 when output was suppressed). `scores` are the decoder's
+// cross-attention alignment over text tokens [text_offset, text_offset + scores.size()) in the
+// flattened token sequence; empty for inserted silence. `pointer` is the attention-prior
+// position (absolute token index) after the step, or -1.
+struct magpie_alignment_step {
+    int frames = 0;
+    int text_offset = 0;
+    int pointer = -1;
+    std::vector<float> scores;
+};
+
 struct stream_run_metrics {
+    std::vector<magpie_alignment_step> alignment;
+    int samples_per_frame = 0;
+    int codec_sample_rate = 0;
     int64_t start_us = 0;
     int chunks = 0;
     int e2e_chunks = 0;

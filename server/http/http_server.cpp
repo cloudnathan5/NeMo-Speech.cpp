@@ -33,6 +33,35 @@
 
 namespace nemo_speech::http {
 namespace {
+
+std::string
+encode_base64(const std::string& input) {
+    static const char table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string output;
+    output.reserve((input.size() + 2) / 3 * 4);
+    size_t i = 0;
+    for (; i + 2 < input.size(); i += 3) {
+        const uint32_t v = (static_cast<uint32_t>(static_cast<uint8_t>(input[i])) << 16) |
+                           (static_cast<uint32_t>(static_cast<uint8_t>(input[i + 1])) << 8) |
+                           static_cast<uint32_t>(static_cast<uint8_t>(input[i + 2]));
+        output.push_back(table[(v >> 18) & 63]);
+        output.push_back(table[(v >> 12) & 63]);
+        output.push_back(table[(v >> 6) & 63]);
+        output.push_back(table[v & 63]);
+    }
+    const size_t rest = input.size() - i;
+    if (rest > 0) {
+        uint32_t v = static_cast<uint32_t>(static_cast<uint8_t>(input[i])) << 16;
+        if (rest == 2)
+            v |= static_cast<uint32_t>(static_cast<uint8_t>(input[i + 1])) << 8;
+        output.push_back(table[(v >> 18) & 63]);
+        output.push_back(table[(v >> 12) & 63]);
+        output.push_back(rest == 2 ? table[(v >> 6) & 63] : '=');
+        output.push_back('=');
+    }
+    return output;
+}
+
 using json::Value;
 
 constexpr const char* kPlaygroundParts[] = {
@@ -538,6 +567,24 @@ struct Server::Impl {
             body["version"] = NEMO_SPEECH_VERSION_STR;
             response.set_content(body.dump(), "application/json");
         });
+        server->Get(
+            "/v1/audio/voices", [this](const httplib::Request&, httplib::Response& response) {
+#if defined(NEMO_SPEECH_REGISTRY_TTS)
+                auto model = this->models.tts();
+                Value root(Value::Object{});
+                root["model"] = model->model_name();
+                Value::Array voices;
+                for (const auto& voice : model->speaker_names()) voices.emplace_back(voice);
+                root["voices"] = std::move(voices);
+                Value::Array languages;
+                for (const auto& language : model->supported_language_codes())
+                    languages.emplace_back(language);
+                root["languages"] = std::move(languages);
+                response.set_content(root.dump(), "application/json");
+#else
+                fail(response, 501, "this build does not include TTS");
+#endif
+            });
         server->Get("/v1/models", [this](const httplib::Request&, httplib::Response& response) {
             Value root(Value::Object{});
             root["object"] = "list";
@@ -581,6 +628,7 @@ struct Server::Impl {
                 item["owned_by"] = "local";
                 item["capability"] = "speech";
                 item["device"] = this->models.device_label();
+                item["word_timestamps"] = true;
                 Value::Array voices;
                 for (const auto& voice : model->speaker_names()) voices.emplace_back(voice);
                 item["voices"] = std::move(voices);
@@ -749,8 +797,15 @@ struct Server::Impl {
                     throw std::invalid_argument(
                         "this model does not support changing speech speed");
                 const std::string format = body.string_or("response_format", "wav");
-                if (format != "wav" && format != "pcm")
-                    throw std::invalid_argument("response_format must be wav or pcm");
+                const bool timed = format == "json" || format == "verbose_json" ||
+                                   format == "srt" || format == "vtt";
+                if (format != "wav" && format != "pcm" && !timed)
+                    throw std::invalid_argument(
+                        "response_format must be wav, pcm, json, verbose_json, srt, or vtt");
+                // JSON responses embed the audio as base64 in this container
+                const std::string audio_format = body.string_or("audio_format", "wav");
+                if (audio_format != "wav" && audio_format != "pcm")
+                    throw std::invalid_argument("audio_format must be wav or pcm");
 
                 uint64_t generation = 0;
                 if (this->config.preempt_tts) {
@@ -802,6 +857,83 @@ struct Server::Impl {
                               << " codec_icl_p99_ms=" << stats.codec_icl_p99_ms
                               << " e2e_ttfa_ms=" << stats.e2e_ttfa_ms
                               << " e2e_rtfx=" << stats.e2e_rtfx << '\n';
+                }
+                if (timed) {
+                    const double duration =
+                        result.metadata.sample_rate > 0
+                            ? static_cast<double>(pcm.size() / 2) / result.metadata.sample_rate
+                            : 0.0;
+                    if (format == "srt" || format == "vtt") {
+                        std::vector<subtitle::Word> words;
+                        words.reserve(result.words.size());
+                        for (const auto& word : result.words) {
+                            subtitle::Word item;
+                            item.text = word.word;
+                            item.start_ms = static_cast<int>(std::lround(word.start * 1000.0));
+                            item.end_ms = static_cast<int>(
+                                std::lround(std::min(word.end, duration) * 1000.0));
+                            item.confidence = 1.0f;
+                            words.push_back(std::move(item));
+                        }
+                        const int audio_ms = std::max(1, static_cast<int>(duration * 1000.0));
+                        response.set_content(
+                            subtitle::render_cues(
+                                subtitle::make_cues(
+                                    words, result.metadata.processed_text, audio_ms),
+                                format == "vtt"),
+                            format == "vtt" ? "text/vtt" : "text/plain; charset=utf-8");
+                        return;
+                    }
+                    Value root(Value::Object{});
+                    root["text"] = result.metadata.processed_text;
+                    root["language"] = result.metadata.language_code;
+                    root["voice"] =
+                        result.metadata.speaker >= 0 &&
+                                result.metadata.speaker <
+                                    static_cast<int>(synthesizer->speaker_names().size())
+                            ? Value(synthesizer->speaker_names()[result.metadata.speaker])
+                            : Value(result.metadata.speaker);
+                    root["sample_rate"] = result.metadata.sample_rate;
+                    root["duration"] = duration;
+                    root["audio_format"] = audio_format;
+                    root["audio"] = encode_base64(
+                        audio_format == "pcm" ? pcm
+                                              : audio::pcm16_wav(pcm, result.metadata.sample_rate));
+                    Value::Array words;
+                    for (const auto& word : result.words) {
+                        Value item(Value::Object{});
+                        item["word"] = word.word;
+                        item["start"] = std::round(word.start * 1000.0) / 1000.0;
+                        item["end"] = std::round(std::min(word.end, duration) * 1000.0) / 1000.0;
+                        words.emplace_back(std::move(item));
+                    }
+                    root["words"] = std::move(words);
+                    if (body.bool_or("debug_alignment")) {
+                        // per decoder step: emitted frames, window offset, prior pointer, scores
+                        const auto& st = result.stats;
+                        Value::Array steps;
+                        for (size_t s = 0; s < st.align_frames.size(); ++s) {
+                            Value step(Value::Object{});
+                            step["frames"] = st.align_frames[s];
+                            step["offset"] = st.align_text_offset[s];
+                            step["pointer"] = st.align_pointer[s];
+                            Value::Array scores;
+                            for (float v : st.align_scores[s])
+                                scores.emplace_back(static_cast<double>(v));
+                            step["scores"] = std::move(scores);
+                            steps.emplace_back(std::move(step));
+                        }
+                        root["alignment_steps"] = std::move(steps);
+                        Value::Array token_words;
+                        for (int32_t w : result.token_words) token_words.emplace_back(w);
+                        root["token_words"] = std::move(token_words);
+                        root["seconds_per_frame"] =
+                            st.codec_sample_rate > 0
+                                ? static_cast<double>(st.samples_per_frame) / st.codec_sample_rate
+                                : 0.0;
+                    }
+                    response.set_content(root.dump(), "application/json");
+                    return;
                 }
                 if (format == "pcm")
                     response.set_content(std::move(pcm), "audio/pcm");

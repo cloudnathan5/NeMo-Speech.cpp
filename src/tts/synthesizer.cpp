@@ -5,9 +5,12 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 #include "audio_resampler.h"
@@ -48,7 +51,321 @@ add_preparation_timing(MagpieSynthesisStats& stats, const PreparedSynthesis& req
     stats.e2e_rtfx = stats.rtfx;
 }
 
+// Monotonic best path through the decoder's text attention: one text token per decoder step,
+// never moving backwards and advancing at most kMaxAdvance tokens per step. Returns the
+// absolute token index per step (-1 for steps without attention, e.g. inserted silence).
+std::vector<int>
+attention_token_path(const MagpieSynthesisStats& stats) {
+    constexpr int kMaxAdvance = 4;
+    constexpr float kFloor = 1e-6f;
+    constexpr float kLongJumpPenalty = 8.0f;
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    const size_t n_steps = stats.align_scores.size();
+    std::vector<int> path(n_steps, -1);
+
+    struct Column {
+        size_t step = 0;
+        int offset = 0;
+        std::vector<float> score;
+        std::vector<int> back;  // absolute token index of the previous column's state
+    };
+    std::vector<Column> columns;
+    for (size_t s = 0; s < n_steps; ++s) {
+        const auto& scores = stats.align_scores[s];
+        if (scores.empty())
+            continue;
+        Column col;
+        col.step = s;
+        col.offset = s < stats.align_text_offset.size() ? stats.align_text_offset[s] : 0;
+        const int len = static_cast<int>(scores.size());
+        col.score.assign((size_t)len, neg_inf);
+        col.back.assign((size_t)len, -1);
+        if (columns.empty()) {
+            for (int j = 0; j < len; ++j)
+                col.score[(size_t)j] = std::log(std::max(scores[(size_t)j], kFloor));
+        } else {
+            const Column& prev = columns.back();
+            const int prev_len = static_cast<int>(prev.score.size());
+            // best previous state at or below each absolute index (prefix max)
+            std::vector<float> prefix_best((size_t)prev_len, neg_inf);
+            std::vector<int> prefix_arg((size_t)prev_len, -1);
+            for (int i = 0; i < prev_len; ++i) {
+                const bool take = i == 0 || prev.score[(size_t)i] > prefix_best[(size_t)i - 1];
+                prefix_best[(size_t)i] = take ? prev.score[(size_t)i] : prefix_best[(size_t)i - 1];
+                prefix_arg[(size_t)i] = take ? i : prefix_arg[(size_t)i - 1];
+            }
+            for (int j = 0; j < len; ++j) {
+                const int abs_j = col.offset + j;
+                float best = neg_inf;
+                int best_abs = -1;
+                for (int d = 0; d <= kMaxAdvance; ++d) {
+                    const int i = abs_j - d - prev.offset;
+                    if (i < 0 || i >= prev_len)
+                        continue;
+                    if (prev.score[(size_t)i] > best) {
+                        best = prev.score[(size_t)i];
+                        best_abs = prev.offset + i;
+                    }
+                }
+                if (best_abs < 0) {
+                    // window moved (longform): allow a longer forward jump at a cost
+                    const int i = std::min(abs_j - prev.offset, prev_len - 1);
+                    if (i >= 0 && prefix_arg[(size_t)i] >= 0) {
+                        best = prefix_best[(size_t)i] - kLongJumpPenalty;
+                        best_abs = prev.offset + prefix_arg[(size_t)i];
+                    }
+                }
+                if (best_abs < 0)
+                    continue;
+                col.score[(size_t)j] = best + std::log(std::max(scores[(size_t)j], kFloor));
+                col.back[(size_t)j] = best_abs;
+            }
+        }
+        columns.push_back(std::move(col));
+    }
+    if (columns.empty())
+        return path;
+
+    // backtrack from the best final state
+    const Column& last = columns.back();
+    int state_abs = -1;
+    float best = -std::numeric_limits<float>::infinity();
+    for (size_t j = 0; j < last.score.size(); ++j) {
+        if (last.score[j] > best) {
+            best = last.score[j];
+            state_abs = last.offset + static_cast<int>(j);
+        }
+    }
+    for (size_t c = columns.size(); c-- > 0;) {
+        const Column& col = columns[c];
+        path[col.step] = state_abs;
+        const int j = state_abs - col.offset;
+        if (j < 0 || j >= static_cast<int>(col.back.size()))
+            break;
+        state_abs = col.back[(size_t)j];
+        if (state_abs < 0 && c > 0)
+            break;
+    }
+    return path;
+}
+
+int
+env_int(const char* name, int fallback) {
+    const char* value = std::getenv(name);
+    if (!value || !*value)
+        return fallback;
+    char* end = nullptr;
+    const long parsed = std::strtol(value, &end, 10);
+    return end && *end == '\0' ? static_cast<int>(parsed) : fallback;
+}
+
+// Pauses (runs of quiet hops at least min_s long) as [start, end) in seconds.
+std::vector<std::pair<double, double>>
+find_pauses(const std::vector<float>& hop_db, double hop_s, float floor_db, double min_s) {
+    std::vector<std::pair<double, double>> pauses;
+    if (hop_db.empty() || hop_s <= 0.0)
+        return pauses;
+    std::vector<float> sorted(hop_db);
+    const size_t p95 = std::min(sorted.size() - 1, (size_t)(0.95 * (double)(sorted.size() - 1)));
+    std::nth_element(sorted.begin(), sorted.begin() + (long)p95, sorted.end());
+    const float threshold = sorted[p95] + floor_db;
+    size_t i = 0;
+    while (i < hop_db.size()) {
+        if (hop_db[i] > threshold) {
+            ++i;
+            continue;
+        }
+        size_t j = i;
+        while (j < hop_db.size() && hop_db[j] <= threshold) ++j;
+        if ((double)(j - i) * hop_s >= min_s)
+            pauses.emplace_back((double)i * hop_s, (double)j * hop_s);
+        i = j;
+    }
+    return pauses;
+}
+
+// The pause a word really starts after, if any: one the word starts inside; one that begins early
+// in the word (within half its span, at least 0.1 s) and lasts >= 0.25 s; or, for a word the path
+// gave no frames, one that begins within 0.3 s of it and lasts >= 0.25 s.
+const std::pair<double, double>*
+pause_before_word(double b, double e, const std::vector<std::pair<double, double>>& pauses) {
+    constexpr double kEarlyFraction = 0.5;
+    constexpr double kMinEarly = 0.1;
+    constexpr double kMinPause = 0.25;
+    constexpr double kZeroLengthLookahead = 0.3;
+    for (const auto& p : pauses) {
+        if (p.second <= b)
+            continue;
+        if (p.first <= b)
+            return &p;
+        const double span = e - b;
+        const double length = p.second - p.first;
+        if (span <= 1e-9)
+            return p.first - b <= kZeroLengthLookahead && length >= kMinPause ? &p : nullptr;
+        if (p.first >= e)
+            return nullptr;
+        return length >= kMinPause && p.first - b <= std::max(kMinEarly, kEarlyFraction * span)
+                   ? &p
+                   : nullptr;
+    }
+    return nullptr;
+}
+
+// A word that starts in (or just before) a pause really starts when speech resumes. Words
+// squeezed past the resumption share the speech up to the next word whose end lies after it,
+// by token count.
+void
+snap_words_to_speech(
+    std::vector<WordTiming>& words, const std::vector<int>& token_counts,
+    const std::vector<std::pair<double, double>>& pauses) {
+    size_t i = 0;
+    while (i < words.size()) {
+        const auto* pause = pause_before_word(words[i].start, words[i].end, pauses);
+        if (!pause) {
+            ++i;
+            continue;
+        }
+        const double onset = pause->second;
+        size_t k = i;
+        while (k < words.size() && words[k].end <= onset + 0.02) ++k;
+        if (k >= words.size()) {
+            ++i;
+            continue;
+        }
+        const double end_k = words[k].end;
+        double total = 0.0;
+        for (size_t j = i; j <= k; ++j) total += std::max(token_counts[j], 1);
+        double t = onset;
+        for (size_t j = i; j <= k; ++j) {
+            const double d = (end_k - onset) * std::max(token_counts[j], 1) / total;
+            words[j].start = t;
+            words[j].end = t + d;
+            t += d;
+        }
+        i = k + 1;
+    }
+}
+
 }  // namespace
+
+// Word timing from Magpie's decoder attention:
+//  1. a monotonic path through the per-step text attention picks one token per decoder step;
+//  2. the attention runs ahead of the audio it produces by a near-constant ~6 codec frames
+//     (~280 ms), so each audio frame takes the token attended `lead` frames earlier;
+//  3. during a pause the attention moves on to the next word before speech resumes, so a word
+//     that starts in (or just before) a measured pause is moved to the pause end.
+// Measured against wav2vec2 CTC forced alignment over 42 utterances / 689 words (5 voices,
+// single sentences and multi-chunk paragraphs): start MAE ~64 ms, end MAE ~70 ms, 84% of starts
+// within 100 ms.
+// Tuning: NEMO_SPEECH_TTS_ALIGN=pointer (greedy prior position instead of the path),
+// NEMO_SPEECH_TTS_ALIGN_LEAD_FRAMES (default 6), NEMO_SPEECH_TTS_ALIGN_PAUSES=0 (no step 3).
+std::vector<WordTiming>
+align_words_from_attention(
+    const MagpieSynthesisStats& stats, const std::vector<std::string>& words,
+    const std::vector<int32_t>& token_words, const std::vector<float>& hop_db, double hop_s) {
+    std::vector<WordTiming> out;
+    if (words.empty() || stats.samples_per_frame <= 0 || stats.codec_sample_rate <= 0)
+        return out;
+    const size_t n_steps = stats.align_frames.size();
+    if (stats.align_scores.size() != n_steps || stats.align_pointer.size() != n_steps)
+        return out;
+
+    const char* method = std::getenv("NEMO_SPEECH_TTS_ALIGN");
+    std::vector<int> path;
+    if (method && std::string(method) == "pointer") {
+        path.assign(stats.align_pointer.begin(), stats.align_pointer.end());
+        for (size_t s = 0; s < n_steps; ++s)
+            if (stats.align_scores[s].empty())
+                path[s] = -1;  // inserted silence
+    } else {
+        path = attention_token_path(stats);
+    }
+    const int lead = std::max(0, env_int("NEMO_SPEECH_TTS_ALIGN_LEAD_FRAMES", 6));
+
+    // attention token per emitted frame; inserted silence splits segments
+    std::vector<int> attention;
+    std::vector<bool> silence;
+    for (size_t s = 0; s < n_steps; ++s) {
+        const int frames = std::max(0, static_cast<int>(stats.align_frames[s]));
+        const bool is_silence = stats.align_scores[s].empty();
+        attention.insert(attention.end(), (size_t)frames, is_silence ? -1 : path[s]);
+        silence.insert(silence.end(), (size_t)frames, is_silence);
+    }
+    const size_t n_frames = attention.size();
+    std::vector<int> frame_token(n_frames, -1);
+    int previous_last = -1;  // last attended token of the previous segment
+    size_t a = 0;
+    while (a < n_frames) {
+        if (silence[a]) {
+            ++a;
+            continue;
+        }
+        size_t b = a;
+        while (b < n_frames && !silence[b]) ++b;
+        int first_token = -1;
+        for (size_t f = a; f < b && first_token < 0; ++f) first_token = attention[f];
+        const int ramp_from = previous_last + 1;
+        for (size_t f = a; f < b; ++f) {
+            if (f >= a + (size_t)lead) {
+                frame_token[f] = attention[f - (size_t)lead];
+            } else if (first_token >= 0) {
+                // before the first attention lands: walk from the segment's first token
+                const double u = lead > 0 ? (double)(f - a) / lead : 1.0;
+                frame_token[f] = ramp_from + (int)std::lround((first_token - ramp_from) * u);
+            }
+        }
+        for (size_t f = b; f-- > a;) {
+            if (attention[f] >= 0) {
+                previous_last = attention[f];
+                break;
+            }
+        }
+        a = b;
+    }
+
+    const double seconds_per_frame =
+        static_cast<double>(stats.samples_per_frame) / stats.codec_sample_rate;
+    std::vector<long long> first(words.size(), -1);
+    std::vector<long long> last_end(words.size(), -1);
+    for (size_t f = 0; f < n_frames; ++f) {
+        const int token = frame_token[f];
+        if (token < 0 || token >= static_cast<int>(token_words.size()))
+            continue;
+        const int w = token_words[(size_t)token];
+        if (w < 0 || w >= static_cast<int>(words.size()))
+            continue;
+        if (first[(size_t)w] < 0)
+            first[(size_t)w] = (long long)f;
+        last_end[(size_t)w] = (long long)f + 1;
+    }
+
+    // Keep words ordered and non-overlapping; a word the path skipped gets a zero-length slot
+    // at the end of the previous word.
+    out.resize(words.size());
+    long long cursor = 0;
+    for (size_t w = 0; w < words.size(); ++w) {
+        long long b = first[w];
+        long long e = last_end[w];
+        if (b < 0) {
+            b = e = cursor;
+        }
+        b = std::max(b, cursor);
+        e = std::max(e, b);
+        out[w].word = words[w];
+        out[w].start = b * seconds_per_frame;
+        out[w].end = e * seconds_per_frame;
+        cursor = e;
+    }
+
+    if (env_int("NEMO_SPEECH_TTS_ALIGN_PAUSES", 1) != 0 && !hop_db.empty()) {
+        std::vector<int> token_counts(words.size(), 0);
+        for (int32_t w : token_words)
+            if (w >= 0 && w < static_cast<int32_t>(words.size()))
+                ++token_counts[(size_t)w];
+        snap_words_to_speech(out, token_counts, find_pauses(hop_db, hop_s, -25.0f, 0.12));
+    }
+    return out;
+}
 
 struct Synthesizer::Impl {
     explicit Impl(SynthesizerConfig config)
@@ -186,6 +503,16 @@ Synthesizer::prepare(const SynthesisRequest& request) const {
     for (const auto& chunk : tokenized.chunks) {
         prepared.token_chunks.push_back(chunk.tokens);
         processed_chunks.push_back(chunk.text);
+        const bool has_words = !chunk.words.empty() && chunk.word_ids.size() == chunk.tokens.size();
+        const int32_t word_base = static_cast<int32_t>(prepared.words.size());
+        for (size_t t = 0; t < chunk.tokens.size(); ++t) {
+            const int32_t local = has_words ? chunk.word_ids[t] : -1;
+            prepared.token_words.push_back(
+                local >= 0 && local < static_cast<int32_t>(chunk.words.size()) ? word_base + local
+                                                                               : -1);
+        }
+        if (has_words)
+            prepared.words.insert(prepared.words.end(), chunk.words.begin(), chunk.words.end());
     }
     prepared.metadata.processed_text = join(processed_chunks, " ");
     if (processed_chunks.empty() && !prepared.tokens.empty())
@@ -219,7 +546,30 @@ Synthesizer::synthesize(const PreparedSynthesis& request, const PcmCallback& cal
         }
         return true;
     };
+    // Energy per 256-sample hop of the model-rate audio, for pause detection in word timing.
+    constexpr size_t kHop = 256;
+    const bool want_words = !request.words.empty();
+    std::vector<float> hop_db;
+    double hop_energy = 0.0;
+    size_t hop_fill = 0;
+    auto measure = [&](const std::string& pcm) {
+        for (size_t i = 0; i + 1 < pcm.size(); i += 2) {
+            const auto low = static_cast<uint8_t>(pcm[i]);
+            const auto high = static_cast<uint8_t>(pcm[i + 1]);
+            const double v = static_cast<int16_t>(
+                                 static_cast<uint16_t>(low) | (static_cast<uint16_t>(high) << 8)) /
+                             32768.0;
+            hop_energy += v * v;
+            if (++hop_fill == kHop) {
+                hop_db.push_back(static_cast<float>(10.0 * std::log10(hop_energy / kHop + 1e-10)));
+                hop_energy = 0.0;
+                hop_fill = 0;
+            }
+        }
+    };
     auto process = [&](const std::string& pcm) {
+        if (want_words)
+            measure(pcm);
         if (!resampler)
             return emit(pcm);
         std::vector<uint8_t> converted;
@@ -247,6 +597,12 @@ Synthesizer::synthesize(const PreparedSynthesis& request, const PcmCallback& cal
     result.stats.rtfx =
         result.stats.elapsed_s > 0.0 ? result.stats.audio_s / result.stats.elapsed_s : 0.0;
     result.stats.e2e_rtfx = result.stats.rtfx;
+    if (!request.words.empty() && request.token_words.size() == request.metadata.token_count) {
+        result.words = align_words_from_attention(
+            result.stats, request.words, request.token_words, hop_db,
+            sample_rate() > 0 ? static_cast<double>(kHop) / sample_rate() : 0.0);
+        result.token_words = request.token_words;
+    }
     return result;
 }
 

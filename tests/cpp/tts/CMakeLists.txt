@@ -108,6 +108,10 @@ endif()
 add_executable(test_tts_terminal_punctuation test_tts_terminal_punctuation.cpp)
 target_link_libraries(test_tts_terminal_punctuation PRIVATE nemo_speech_tts_tokenizer)
 
+add_executable(test_word_timestamps test_word_timestamps.cpp)
+target_link_libraries(test_word_timestamps PRIVATE nemo_speech_tts_magpietts)
+add_test(NAME tts_word_timestamps COMMAND test_word_timestamps)
+
 add_executable(test_text_normalizer test_text_normalizer.cpp)
 target_link_libraries(
     test_text_normalizer PRIVATE nemo_speech_tts_preproc nemo_speech_tts_tokenizer)

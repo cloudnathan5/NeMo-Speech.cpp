@@ -72,7 +72,64 @@ struct params {
 struct chunk {
     std::string text;
     std::vector<int> tokens;
+    // Word timestamps: words[i] is the i-th spoken word of `text`; word_ids[t] names the word
+    // token t belongs to, or -1 for spaces, punctuation, padding and EOS. Empty when the
+    // tokenizer does not track words; otherwise word_ids.size() == tokens.size().
+    std::vector<std::string> words;
+    std::vector<int> word_ids;
 };
+
+// Close a chunk's word map after its final tokens (EOS, padding) are appended.
+static void
+finish_word_ids(chunk& ch) {
+    if (ch.words.empty()) {
+        ch.word_ids.clear();
+        return;
+    }
+    ch.word_ids.resize(ch.tokens.size(), -1);
+}
+
+// Character-level tokenizers: one symbol per token. Spaces delimit words; symbols that are
+// punctuation (apostrophe excepted) belong to no word. A space-delimited unit made only of
+// punctuation is not a word.
+static void
+assign_symbol_word_ids(
+    const std::vector<std::string>& symbols, const std::unordered_set<std::string>& punct,
+    std::vector<std::string>& words, std::vector<int>& word_ids) {
+    words.clear();
+    word_ids.clear();
+    word_ids.reserve(symbols.size());
+    std::string unit;
+    bool unit_has_word = false;
+    size_t unit_begin = 0;
+    auto close_unit = [&](size_t end) {
+        if (unit_has_word) {
+            words.push_back(unit);
+        } else {
+            for (size_t i = unit_begin; i < end; ++i) word_ids[i] = -1;
+        }
+        unit.clear();
+        unit_has_word = false;
+    };
+    for (size_t i = 0; i < symbols.size(); ++i) {
+        const std::string& s = symbols[i];
+        if (s == " ") {
+            close_unit(i);
+            word_ids.push_back(-1);
+            unit_begin = i + 1;
+            continue;
+        }
+        unit += s;
+        const bool is_punct = s != "'" && punct.count(s) != 0;
+        if (is_punct) {
+            word_ids.push_back(-1);
+        } else {
+            unit_has_word = true;
+            word_ids.push_back((int)words.size());
+        }
+    }
+    close_unit(symbols.size());
+}
 
 struct tokenizer_result {
     std::string language;
@@ -862,6 +919,10 @@ pad_short_text_chunk_before_eos(chunk& ch, int eos_id, int pad_id) {
 
     const size_t pad_count = kMinTokensExcludingFirstAndEos - tokens_excluding_first_and_eos;
     ch.tokens.insert(ch.tokens.begin() + 1, pad_count, pad_id);
+    if (!ch.word_ids.empty()) {
+        ch.word_ids.insert(
+            ch.word_ids.begin() + std::min<size_t>(1, ch.word_ids.size()), pad_count, -1);
+    }
 }
 
 struct ipa_config {
@@ -965,6 +1026,14 @@ class ipa_tokenizer {
     int pad_id() const { return cfg_.offset + token_to_id_.at("<pad>"); }
 
     std::vector<int> encode(const std::string& raw_text) const {
+        return encode(raw_text, nullptr, nullptr);
+    }
+
+    // `words`/`word_ids` (optional, both or neither): the space-delimited words that produce
+    // phonemes, and per returned token the index of its word (-1: space or punctuation).
+    std::vector<int> encode(
+        const std::string& raw_text, std::vector<std::string>* words,
+        std::vector<int>* word_ids) const {
         std::string text = raw_text;
         if (cfg_.locale == "en-US") {
             text = replace_all(text, "’", "'");
@@ -974,49 +1043,83 @@ class ipa_tokenizer {
 
         const std::vector<std::string> pieces = lexical_pieces(text);
         std::vector<std::string> g2p;
+        std::vector<int> g2p_word;  // parallel to g2p
+        std::vector<std::string> unit_words;
+        std::string unit;
+        bool unit_has_word = false;
+        auto close_unit = [&]() {
+            if (unit_has_word) {
+                unit_words.push_back(unit);
+            }
+            unit.clear();
+            unit_has_word = false;
+        };
         for (size_t i = 0; i < pieces.size(); ++i) {
             const auto& piece = pieces[i];
             if (piece == " ") {
+                close_unit();
                 g2p.push_back(piece);
+                g2p_word.push_back(-1);
             } else if (is_word_piece(piece)) {
                 const bool phonemize_single_char =
                     is_single_character_word_piece(piece) &&
                     !has_adjacent_single_character_word_piece(pieces, i);
                 const auto parsed = parse_word(piece, phonemize_single_char);
+                unit += piece;
+                unit_has_word = true;
                 g2p.insert(g2p.end(), parsed.begin(), parsed.end());
+                g2p_word.insert(g2p_word.end(), parsed.size(), (int)unit_words.size());
             } else {
                 const auto chars = split_utf8(piece);
+                unit += piece;
                 g2p.insert(g2p.end(), chars.begin(), chars.end());
+                g2p_word.insert(g2p_word.end(), chars.size(), -1);
             }
         }
+        close_unit();
 
         std::vector<std::string> symbols;
+        std::vector<int> symbol_word;
         std::unordered_set<std::string> token_set(tokens_.begin(), tokens_.end());
         const std::string space = " ";
-        for (const auto& p : g2p) {
+        for (size_t i = 0; i < g2p.size(); ++i) {
+            const auto& p = g2p[i];
             if (p == space && !symbols.empty() && symbols.back() != space) {
                 symbols.push_back(p);
+                symbol_word.push_back(-1);
             } else if ((p == "'" || token_set.count(p) != 0) && token_set.count(p) != 0) {
                 symbols.push_back(p);
+                symbol_word.push_back(p == space ? -1 : g2p_word[i]);
             } else if (punct_.count(p) != 0) {
                 symbols.push_back(p);
+                symbol_word.push_back(-1);
             }
         }
         while (!symbols.empty() && symbols.back() == space) {
             symbols.pop_back();
+            symbol_word.pop_back();
         }
         if (cfg_.pad_with_space) {
             symbols.insert(symbols.begin(), space);
+            symbol_word.insert(symbol_word.begin(), -1);
             symbols.push_back(space);
+            symbol_word.push_back(-1);
         }
 
         std::vector<int> ids;
+        std::vector<int> ids_word;
         ids.reserve(symbols.size());
-        for (const auto& s : symbols) {
-            const auto it = token_to_id_.find(s);
+        for (size_t i = 0; i < symbols.size(); ++i) {
+            const auto it = token_to_id_.find(symbols[i]);
             if (it != token_to_id_.end()) {
                 ids.push_back(cfg_.offset + it->second);
+                ids_word.push_back(symbol_word[i]);
             }
+        }
+        if (words && word_ids) {
+            // A word whose phonemes were all dropped keeps its slot; timing interpolates it.
+            *words = std::move(unit_words);
+            *word_ids = std::move(ids_word);
         }
         return ids;
     }
@@ -1318,12 +1421,26 @@ run_byt5_native(const params& p) {
     for (const std::string& sentence : tokenizer_input_units(p, p.text)) {
         chunk ch;
         ch.text = sentence;
+        std::vector<std::string> byte_symbols;
         for (unsigned char b : sentence) {
             ch.tokens.push_back(p.offset + (int)b + 3);
+            byte_symbols.emplace_back(1, (b == '\t' || b == '\n' || b == '\r') ? ' ' : (char)b);
+        }
+        {
+            static const std::unordered_set<std::string> ascii_punct = [] {
+                std::unordered_set<std::string> out;
+                for (int c = 33; c < 127; ++c) {
+                    if (std::ispunct(c) && c != '\'')
+                        out.insert(std::string(1, (char)c));
+                }
+                return out;
+            }();
+            assign_symbol_word_ids(byte_symbols, ascii_punct, ch.words, ch.word_ids);
         }
         ch.tokens.push_back(p.offset + 1);
         ch.tokens.push_back(result.eos_id);
         pad_short_text_chunk_before_eos(ch, result.eos_id, p.offset);
+        finish_word_ids(ch);
         result.chunks.push_back(std::move(ch));
     }
     return result;
@@ -1365,14 +1482,22 @@ run_hindi_native(const params& p) {
         chars.insert(chars.begin(), space);
         chars.push_back(space);
         ch.tokens.reserve(chars.size() + 1);
+        std::vector<std::string> kept;
         for (const auto& c : chars) {
             const auto it = token_to_id.find(c);
             if (it != token_to_id.end()) {
                 ch.tokens.push_back(p.offset + it->second);
+                kept.push_back(c);
             }
+        }
+        {
+            const auto punct_list = default_punct();
+            const std::unordered_set<std::string> punct(punct_list.begin(), punct_list.end());
+            assign_symbol_word_ids(kept, punct, ch.words, ch.word_ids);
         }
         ch.tokens.push_back(result.eos_id);
         pad_short_text_chunk_before_eos(ch, result.eos_id, pad_id);
+        finish_word_ids(ch);
         result.chunks.push_back(std::move(ch));
     }
     return result;
@@ -1426,8 +1551,15 @@ run_arabic_native(const params& p) {
         symbols.insert(symbols.begin(), " ");
         symbols.push_back(" ");
         for (const auto& symbol : symbols) ch.tokens.push_back(p.offset + ids[symbol]);
+        {
+            const auto punct_list = default_punct();
+            std::unordered_set<std::string> punct(punct_list.begin(), punct_list.end());
+            punct.insert({"،", "؛", "؟"});
+            assign_symbol_word_ids(symbols, punct, ch.words, ch.word_ids);
+        }
         ch.tokens.push_back(result.eos_id);
         pad_short_text_chunk_before_eos(ch, result.eos_id, pad_id);
+        finish_word_ids(ch);
         result.chunks.push_back(std::move(ch));
     }
     return result;

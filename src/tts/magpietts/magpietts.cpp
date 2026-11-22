@@ -1237,6 +1237,8 @@ stream_magpie_to_audio(
     }
 
     metrics.begin();
+    metrics.samples_per_frame = codec.samplesPerFrame();
+    metrics.codec_sample_rate = codec.sampleRate();
     outputs.metrics = &metrics;
 
     if (!workspace.beginRequest(params.threads, use_cuda_sampling, h.stacked_audio_codebooks())) {
@@ -1922,6 +1924,17 @@ stream_magpie_to_audio(
                 decoder_frames_generated += h.frame_stacking_factor;
                 const int frames_to_emit = magpietts_frames_to_emit(
                     frames_remaining, h.frame_stacking_factor, has_eos ? eos_lane : -1);
+                {
+                    magpie_alignment_step record;
+                    record.frames = suppress_nonfinal_codec_output ? 0 : frames_to_emit;
+                    record.text_offset = left_offset;
+                    record.pointer =
+                        attention_prior.initialized() ? attention_prior.lastAttendedAbsolute() : -1;
+                    if ((int)alignment_scores.size() == text_len) {
+                        record.scores = alignment_scores;
+                    }
+                    metrics.alignment.push_back(std::move(record));
+                }
                 if (!suppress_nonfinal_codec_output) {
                     for (int lane = 0; lane < frames_to_emit; ++lane) {
                         const auto& frame = codec_frames[(size_t)lane];
@@ -1984,6 +1997,11 @@ stream_magpie_to_audio(
                         codec_worker.join();
                         return false;
                     }
+                }
+                {
+                    magpie_alignment_step record;
+                    record.frames = boundary_silence_frames;
+                    metrics.alignment.push_back(std::move(record));
                 }
                 if (params.verbose) {
                     fprintf(
